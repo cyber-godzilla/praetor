@@ -10,6 +10,7 @@ server:
   port: 8080
   protocol: ws                    # ws or wss
   login_url: https://login.eternalcitygame.com/login.php
+  fallback_tcp_port: 6730         # tried only if the WebSocket connection fails
 ```
 
 ## Credentials
@@ -778,16 +779,25 @@ disabled.
 
 ## Transport security
 
+Praetor always tries the configured WebSocket endpoint first. If its connection
+fails, it automatically tries the legacy raw TCP endpoint at
+`server.host:server.fallback_tcp_port` (default port `6730`). The TCP fallback
+is never used as the starting transport. It uses TEC's legacy Orchil handshake
+and sends game traffic without encryption, including when the preferred
+WebSocket is configured as `wss`.
+
 The default `server.protocol: ws` and the game's `login_url` determine whether
-traffic is encrypted:
+the preferred transport is encrypted:
 
 - `ws://` sends the session cookies, the MD5 handshake, and all game traffic in
   the clear; an `http://` login URL POSTs your password unencrypted.
 - `wss://` (and an `https://` login URL) are fully supported and recommended
   **if the game server offers TLS**.
 
-praetor logs a startup warning for each cleartext setting but does not force a
-change — the shipped default is `ws://` because the server may not support TLS.
+Praetor logs a startup warning when it actually uses the cleartext TCP fallback.
+It also logs a startup warning for each configured cleartext setting but does
+not force a change — the shipped default is `ws://` because the server may not
+support TLS.
 Switch `server.protocol` to `wss` (and `login_url` to `https://…`) if the server
 accepts it.
 

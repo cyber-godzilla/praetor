@@ -1,6 +1,7 @@
 package session
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -25,6 +26,7 @@ const (
 type Session struct {
 	mu         sync.Mutex
 	conn       *websocket.Conn
+	tcpConn    net.Conn
 	lines      chan string
 	done       chan struct{}
 	closed     bool
@@ -108,18 +110,55 @@ func (s *Session) Connect(url string, cookies []*http.Cookie) error {
 	return nil
 }
 
+// ConnectTCP opens the legacy line-oriented TEC connection. The caller is
+// responsible for sending the legacy authentication messages after ConnectTCP
+// returns. The identifier is sent immediately, matching TECElite's wire
+// protocol without making the WebSocket path depend on it.
+func (s *Session) ConnectTCP(address, identifier string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return ErrSessionClosed
+	}
+	if s.conn != nil || s.tcpConn != nil {
+		return ErrAlreadyConnected
+	}
+
+	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(s.writeWait)); err != nil {
+		conn.Close()
+		return err
+	}
+	if _, err := io.WriteString(conn, identifier+"\r\n"); err != nil {
+		conn.Close()
+		return err
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAlive(true)
+		_ = tcp.SetKeepAlivePeriod(s.pingPeriod)
+	}
+	s.tcpConn = conn
+	go s.readLoop()
+	return nil
+}
+
 // Lines returns a read-only channel that emits complete lines received from
 // the game server.
 func (s *Session) Lines() <-chan string {
 	return s.lines
 }
 
-// Send writes a command to the WebSocket connection, appending \r\n.
+// Send writes a command over the active transport, appending \r\n.
 func (s *Session) Send(command string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed || s.conn == nil {
+	if s.closed || (s.conn == nil && s.tcpConn == nil) {
 		return ErrSessionClosed
 	}
 
@@ -127,6 +166,11 @@ func (s *Session) Send(command string) error {
 	// mutex — and with it Close/IsConnected/pingLoop/readLoop cleanup — for the
 	// minutes it takes TCP retransmission to give up. On error the caller treats
 	// the session as disconnected.
+	if s.tcpConn != nil {
+		_ = s.tcpConn.SetWriteDeadline(time.Now().Add(s.writeWait))
+		_, err := io.WriteString(s.tcpConn, command+"\r\n")
+		return err
+	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeWait))
 	return s.conn.WriteMessage(websocket.TextMessage, []byte(command+"\r\n"))
 }
@@ -144,6 +188,9 @@ func (s *Session) Close() {
 	if s.conn != nil {
 		s.conn.Close()
 	}
+	if s.tcpConn != nil {
+		s.tcpConn.Close()
+	}
 	close(s.done)
 }
 
@@ -156,10 +203,10 @@ func (s *Session) Done() <-chan struct{} {
 func (s *Session) IsConnected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.conn != nil && !s.closed
+	return (s.conn != nil || s.tcpConn != nil) && !s.closed
 }
 
-// readLoop reads WebSocket messages, feeds them through the LineBuffer,
+// readLoop reads messages from the active transport and feeds them through the LineBuffer,
 // and sends complete lines to the lines channel. It runs until the
 // connection is closed or an error occurs.
 func (s *Session) readLoop() {
@@ -175,6 +222,9 @@ func (s *Session) readLoop() {
 		if s.conn != nil {
 			s.conn.Close()
 		}
+		if s.tcpConn != nil {
+			s.tcpConn.Close()
+		}
 		s.mu.Unlock()
 		if !wasClosed {
 			close(s.done)
@@ -182,21 +232,39 @@ func (s *Session) readLoop() {
 		close(s.lines)
 	}()
 
+	if s.tcpConn != nil {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := s.tcpConn.Read(buf)
+			if n > 0 && !s.deliver(buf[:n]) {
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
 	for {
 		_, msg, err := s.conn.ReadMessage()
 		if err != nil {
 			return
 		}
 		_ = s.conn.SetReadDeadline(time.Now().Add(s.pongWait))
-		lines := s.buf.Write(msg)
-		for _, line := range lines {
-			select {
-			case s.lines <- line:
-			case <-s.done:
-				return
-			}
+		if !s.deliver(msg) {
+			return
 		}
 	}
+}
+
+func (s *Session) deliver(data []byte) bool {
+	for _, line := range s.buf.Write(data) {
+		select {
+		case s.lines <- line:
+		case <-s.done:
+			return false
+		}
+	}
+	return true
 }
 
 // pingLoop sends periodic WebSocket ping frames so a dead-but-open connection is

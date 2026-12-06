@@ -739,8 +739,8 @@ func (a *GuiApp) ListAccounts() AccountState {
 	return AccountState{Accounts: accounts, CredentialStore: status}
 }
 
-// ConnectNew logs in with an explicit username/password, connects the
-// WebSocket, and then optionally stores the credentials. Persistence failures
+// ConnectNew logs in with an explicit username/password, connects the game,
+// and then optionally stores the credentials. Persistence failures
 // are returned as a non-fatal warning so a valid game session remains active.
 func (a *GuiApp) ConnectNew(username, password string, store bool) (ConnectResult, error) {
 	result := ConnectResult{CredentialSaveRequested: store}
@@ -802,8 +802,8 @@ func (a *GuiApp) ConnectStored(username string) error {
 	return nil
 }
 
-// connectAndRun opens the WebSocket and launches the blocking Run loop in a
-// goroutine. It returns once the socket is established (or errors).
+// connectAndRun opens the preferred WebSocket transport (with legacy TCP
+// fallback) and launches the blocking Run loop in a goroutine.
 func (a *GuiApp) connectAndRun() error {
 	a.mu.Lock()
 	if a.closing {
@@ -815,7 +815,7 @@ func (a *GuiApp) connectAndRun() error {
 	a.runWG.Add(1)
 	a.mu.Unlock()
 
-	if err := a.client().ConnectWebSocket(); err != nil {
+	if err := a.client().Connect(); err != nil {
 		a.runWG.Done()
 		return err
 	}

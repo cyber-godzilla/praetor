@@ -159,8 +159,8 @@ func (w wrapper) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			newApp, cmd := w.app.Update(msg)
 			w.app = newApp.(ui.App)
 			go func() {
-				if err := w.gc.ConnectWebSocket(); err != nil {
-					log.Printf("WebSocket connect error: %v", err)
+				if err := w.gc.Connect(); err != nil {
+					log.Printf("game connect error: %v", err)
 					return
 				}
 				w.gc.Run()
@@ -184,8 +184,8 @@ func (w wrapper) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Transition to game
 		w.app.SetLoggedIn(true)
 		go func() {
-			if err := w.gc.ConnectWebSocket(); err != nil {
-				log.Printf("WebSocket connect error: %v", err)
+			if err := w.gc.Connect(); err != nil {
+				log.Printf("game connect error: %v", err)
 				return
 			}
 			w.gc.Run()

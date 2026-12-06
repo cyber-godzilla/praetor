@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	neturl "net/url"
 	"os/exec"
@@ -148,9 +149,12 @@ type Client struct {
 	semicolonDelayNanos atomic.Int64
 	unbusyDelayNanos    atomic.Int64
 
-	// authUser and authPassCookie are set by Login and used by handleSecret.
+	// Auth values returned by Login. The account username is needed by the
+	// legacy TCP fallback; authUser is the HTTP session cookie used by WebSocket.
+	authUsername   string
 	authUser       string
 	authPassCookie string
+	legacyTCP      bool
 
 	// handshakeDone is set once the SKOOT auth handshake has run for this
 	// connection. After that, a game line that happens to start "SECRET " is
@@ -458,8 +462,50 @@ func (c *Client) Login(username, password string) error {
 	}
 	c.authUser = userCookie
 	c.authPassCookie = passCookie
+	c.authUsername = username
+	c.legacyTCP = false
 	c.Engine.SetUsername(username)
 	return nil
+}
+
+// Connect tries the preferred WebSocket transport first. It uses TEC's legacy
+// raw TCP protocol only when the WebSocket connection cannot be established.
+func (c *Client) Connect() error {
+	if c.authUser == "" || c.authPassCookie == "" || c.authUsername == "" {
+		return fmt.Errorf("not authenticated — call Login() first")
+	}
+	c.legacyTCP = false
+	if err := c.ConnectWebSocket(); err == nil {
+		return nil
+	} else {
+		log.Printf("[CLIENT] WARNING: WebSocket unavailable (%v); trying unencrypted legacy TCP fallback", err)
+		websocketErr := err
+
+		address := net.JoinHostPort(c.Config.Server.Host, strconv.Itoa(c.Config.Server.FallbackTCPPort))
+		s := session.New()
+		if err := s.ConnectTCP(address, "SKOTOS Orchil 0.2.3/n"); err != nil {
+			return fmt.Errorf("WebSocket connection failed (%v); legacy TCP fallback to %s failed: %w", websocketErr, address, err)
+		}
+		c.setSession(s)
+		c.legacyTCP = true
+
+		// TECElite sends these as separate lines one second apart after the
+		// Orchil identifier. Preserve that ordering and pacing for compatibility.
+		messages := session.BuildAuthMessages(strings.ToLower(c.authUsername), c.authPassCookie, "NONE")
+		for _, message := range messages {
+			time.Sleep(time.Second)
+			if err := s.Send(message); err != nil {
+				s.Close()
+				return fmt.Errorf("legacy TCP fallback connected but authentication could not be sent: %w", err)
+			}
+		}
+		log.Printf("[CLIENT] Connected using legacy TCP fallback at %s", address)
+		c.emit(types.NotificationEvent{
+			Title:   "Connection fallback",
+			Message: "The WebSocket connection was unavailable, so Praetor connected using legacy TCP on port " + strconv.Itoa(c.Config.Server.FallbackTCPPort) + ". This connection is unencrypted.",
+		})
+		return nil
+	}
 }
 
 // ConnectWebSocket opens the WebSocket connection using cookies from a
@@ -481,8 +527,12 @@ func (c *Client) ConnectWebSocket() error {
 	}
 
 	s := session.New()
+	if err := s.Connect(wsURL, cookies); err != nil {
+		s.Close()
+		return err
+	}
 	c.setSession(s)
-	return s.Connect(wsURL, cookies)
+	return nil
 }
 
 // Run is the main loop: reads lines from the session, processes each one,
@@ -492,7 +542,7 @@ func (c *Client) Run() {
 	// goroutine via processLine), the handshake state, and any stale
 	// user-disconnect flag.
 	c.htmlIndent = 0
-	c.handshakeDone = false
+	c.handshakeDone = c.legacyTCP
 
 	sess := c.session()
 

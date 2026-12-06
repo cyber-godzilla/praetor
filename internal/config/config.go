@@ -127,10 +127,11 @@ type OnboardingConfig struct {
 }
 
 type ServerConfig struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	Protocol string `yaml:"protocol"`
-	LoginURL string `yaml:"login_url"`
+	Host            string `yaml:"host"`
+	Port            int    `yaml:"port"`
+	Protocol        string `yaml:"protocol"`
+	LoginURL        string `yaml:"login_url"`
+	FallbackTCPPort int    `yaml:"fallback_tcp_port"`
 }
 
 type CommandsConfig struct {
@@ -765,10 +766,11 @@ func defaultDisplayProfile() DisplayProfileConfig {
 func Defaults() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host:     "game.eternalcitygame.com",
-			Port:     8080,
-			Protocol: "ws",
-			LoginURL: "https://login.eternalcitygame.com/login.php",
+			Host:            "game.eternalcitygame.com",
+			Port:            8080,
+			Protocol:        "ws",
+			LoginURL:        "https://login.eternalcitygame.com/login.php",
+			FallbackTCPPort: 6730,
 		},
 		Commands: CommandsConfig{
 			DefaultDelay:     Duration{defaultCommandDelay},
@@ -1234,6 +1236,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be 1-65535, got %d", c.Server.Port)
+	}
+	if c.Server.FallbackTCPPort <= 0 || c.Server.FallbackTCPPort > 65535 {
+		return fmt.Errorf("server.fallback_tcp_port must be 1-65535, got %d", c.Server.FallbackTCPPort)
 	}
 	if c.Server.Protocol != "ws" && c.Server.Protocol != "wss" {
 		return fmt.Errorf("server.protocol must be 'ws' or 'wss', got %q", c.Server.Protocol)
