@@ -53,7 +53,7 @@ jobs:
               echo "::error::Missing release summary: $summary_file"
               exit 1
             fi
-            summary="$(tr '\n' ' ' < "$summary_file" | xargs)"
+            summary="$(tr '\n' ' ' < "$summary_file" | sed -E 's/[[:space:]]+/ /g; s/^ +//; s/ +$//')"
             if [ -z "$summary" ] || [[ "$summary" == *"-->"* ]]; then
               echo "::error::Release summary is empty or contains an HTML-comment terminator"
               exit 1
