@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { RowHeights } from "../lib/row-heights";
   import type { Tab, Line } from "../lib/store.svelte";
   import { store } from "../lib/store.svelte";
   import type { Segment } from "../lib/types";
@@ -7,6 +8,8 @@
   import { matchingLineIds, stepIndex } from "../lib/search";
   import { safeColor } from "../lib/color";
   import {
+    LINE_HEIGHT_RATIO,
+    FOLLOW_BAND_LINES,
     followBandPx,
     gapToBottom,
     withinBand,
@@ -93,6 +96,7 @@
       sampleMetrics();
       return;
     }
+    if (top === lastTop) return;
     const movedUp = top < lastTop;
     autoFollow = nextAutoFollow({
       gapPx: gapToBottom(viewport),
@@ -100,6 +104,7 @@
       current: autoFollow,
       userMovedAway: userScrollActive || movedUp,
     });
+    captureAnchor();
     lastTop = top;
     // Native wheel/touch momentum can continue after its input event. Keep the
     // user-intent window alive until scrolling itself has gone quiet.
@@ -139,6 +144,7 @@
       current: autoFollow,
       userMovedAway: movedAway,
     });
+    captureAnchor();
     lastTop = viewport.scrollTop;
     sampleMetrics();
   }
@@ -270,6 +276,7 @@
       ignoreScroll = true;
       viewport.scrollTop = 0;
     }
+    captureAnchor();
     lastTop = 0;
     sampleMetrics();
   }
@@ -293,17 +300,124 @@
     else applyUserScrollPosition(movedAway);
   }
 
-  let firstLineID: number | undefined;
+  // The anchor identifies a logical row, not a pixel in a shrinking buffer.
+  // Preserve its intra-row offset through head trims and wrapping corrections.
+  let anchor = $state.raw({ index: 0, offset: 0 });
+  let contentWidth = $state(0);
+  const heights = $derived.by(() => {
+    void tab.lines;
+    void contentWidth;
+    return new RowHeights(fontSize * LINE_HEIGHT_RATIO);
+  });
+  let measurements = $state(0);
+
+  function captureAnchor() {
+    if (!autoFollow) {
+      anchor = heights.locate(tab.lines.first, tab.lines.end, viewport.scrollTop);
+    }
+  }
+
+  // Native selection can cross a window boundary. Keep selected rows mounted
+  // until the selection collapses, including while dragging beyond the pane.
+  let selection = $state.raw<{ first: number; end: number } | null>(null);
+  function onSelectionChange() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !contentEl || !sel.rangeCount) {
+      selection = null;
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!range.intersectsNode(contentEl)) {
+      selection = null;
+      return;
+    }
+    function selectedRow(node: Node, fallback: number) {
+      const el = node instanceof Element ? node : node.parentElement;
+      const row = el?.closest<HTMLElement>("[data-row]");
+      return row && contentEl.contains(row) ? Number(row.dataset.row) : fallback;
+    }
+    selection = {
+      first: selectedRow(range.startContainer, visible.from),
+      end: selectedRow(range.endContainer, visible.to - 1) + 1,
+    };
+  }
+
+  const viewportHeight = $derived(metrics.clientHeight || 800);
+  const visible = $derived.by(() => {
+    const { first, end } = tab.lines;
+    // One extra screen either side covers page keys and wheel momentum.
+    const screen = Math.ceil(viewportHeight / heights.estimate) + 2;
+    // A short mobile pane can be smaller than the tail follow band.
+    const top = autoFollow ? end - Math.max(screen, FOLLOW_BAND_LINES) : Math.max(first, anchor.index);
+    let from = Math.max(first, top - screen);
+    let to = autoFollow ? end : Math.min(end, top + 2 * screen);
+    // A reader may leave a few words selected and jump to End. Pin just
+    // those rows, without materializing thousands of intervening lines.
+    let gap: { start: number; end: number } | undefined;
+    if (selection && selection.end > first) {
+      if (selection.end < from) gap = { start: selection.end, end: from };
+      if (selection.first > to) gap = { start: to, end: selection.first };
+      from = Math.max(first, Math.min(from, selection.first));
+      to = Math.min(end, Math.max(to, selection.end));
+    }
+    const rows = gap ? tab.lines.range(from, gap.start).concat(tab.lines.range(gap.end, to))
+      : tab.lines.range(from, to);
+    return { from, to, rows, gap };
+  });
+
+  const spacing = $derived.by(() => {
+    void measurements;
+    const { first, end } = tab.lines;
+    return {
+      above: heights.height(first, visible.from),
+      below: heights.height(visible.to, end),
+      gap: visible.gap ? heights.height(visible.gap.start, visible.gap.end) : 0,
+      top: autoFollow || anchor.index < first ? 0 : heights.height(first, anchor.index) + anchor.offset,
+    };
+  });
+
+  // Only mounted rows are observed. This covers late font changes, suppressed
+  // text toggles and wrapping without synchronously laying out each append.
+  const rowObserver = new ResizeObserver(entries => {
+    let changed = false;
+    for (const { target, contentRect } of entries) {
+      const index = Number((target as HTMLElement).dataset.row);
+      if (contentRect.height && index >= tab.lines.first && target.isConnected) {
+        if (heights.measure(index, contentRect.height)) changed = true;
+      }
+    }
+    if (changed) measurements++;
+  });
+
+  function measureWindow() {
+    let changed = false;
+    for (const row of contentEl.querySelectorAll<HTMLElement>("[data-row]")) {
+      if (heights.measure(Number(row.dataset.row), row.getBoundingClientRect().height)) changed = true;
+    }
+    if (changed) measurements++;
+    return changed;
+  }
+
+  function observeRow(node: HTMLElement) {
+    rowObserver.observe(node);
+    return { destroy: () => rowObserver.unobserve(node) };
+  }
+
   $effect(() => {
-    // At the scrollback cap, length returns to the same value after every head
-    // trim. Also depend on the newest identity so every append schedules follow.
-    void tab.lines.length;
-    void tab.lines[tab.lines.length - 1]?.id;
-    const nextFirstLineID = tab.lines[0]?.id;
-    const frontTrimmed = firstLineID !== undefined && nextFirstLineID !== firstLineID;
-    firstLineID = nextFirstLineID;
-    if (autoFollow) followTail(false, frontTrimmed);
-    sampleMetrics();
+    heights.discardBefore(tab.lines.first);
+    void tab.lines.end;
+    const top = spacing.top;
+    if (!viewport) return;
+    // We own anchoring for both the live tail and detached history. Programmatic
+    // corrections update lastTop before the resulting scroll event arrives.
+    if (autoFollow) {
+      setTailPosition();
+      followTail();
+    } else {
+      viewport.scrollTop = top;
+      lastTop = viewport.scrollTop;
+      sampleMetrics();
+    }
   });
 
   // Re-anchor when either the viewport or rendered content changes geometry.
@@ -311,6 +425,10 @@
   $effect(() => {
     if (!viewport || !contentEl) return;
     const ro = new ResizeObserver(() => {
+      if (contentWidth !== contentEl.clientWidth) {
+        contentWidth = contentEl.clientWidth;
+        measureWindow();
+      }
       if (autoFollow) followTail();
       sampleMetrics();
     });
@@ -319,16 +437,17 @@
     return () => ro.disconnect();
   });
 
-  // Font-size changes reflow line heights without resizing the viewport, so
-  // re-follow explicitly when it changes.
+  // Refresh the mounted measurements even if changing the font does not resize the pane.
   $effect(() => {
     void fontSize;
+    if (contentEl) untrack(measureWindow);
     if (autoFollow) followTail();
     sampleMetrics();
   });
 
   onDestroy(() => {
     destroyed = true;
+    rowObserver.disconnect();
     endUserScroll();
     if (tailFrame) cancelAnimationFrame(tailFrame);
     if (verifyFrame) cancelAnimationFrame(verifyFrame);
@@ -336,7 +455,8 @@
 
   // Snap to the bottom and resume following when switching to another tab.
   $effect(() => {
-    void tab.name;
+    void tab.lines;
+    selection = null;
     autoFollow = true;
     followTail();
     sampleMetrics();
@@ -350,7 +470,7 @@
   const searchMatches = $derived(
     store.searchOpen && searchQuery.trim()
       ? matchingLineIds(
-          tab.lines.map((line) => ({ id: line.id, text: textOf(line) })),
+          tab.lines.range().map((line) => ({ id: line.id, text: textOf(line) })),
           searchQuery,
         )
       : [],
@@ -384,9 +504,21 @@
       .join("");
   }
 
-  function scrollToCurrent() {
+  async function scrollToCurrent() {
     const id = searchMatches[searchIdx];
     if (id === undefined || !viewport) return;
+    const index = tab.lines.indexOfID(id);
+    if (index < 0) return;
+    autoFollow = false;
+    anchor = { index, offset: 0 };
+    // Mount the window, then account for wrapped rows above the match
+    // before converting its centered scrollTop back to a logical anchor.
+    await tick();
+    if (!viewport || currentMatchId !== id) return;
+    if (measureWindow()) {
+      await tick();
+      if (!viewport || currentMatchId !== id) return;
+    }
     const element = viewport.querySelector(`[data-lid="${id}"]`);
     element?.scrollIntoView({ block: "center" });
     onScroll();
@@ -395,13 +527,13 @@
   function onQueryInput(query: string) {
     searchQuery = query;
     searchIdx = searchMatches.length - 1;
-    scrollToCurrent();
+    void scrollToCurrent();
   }
 
   function searchStep(delta: number) {
     if (searchMatches.length === 0) return;
     searchIdx = stepIndex(searchIdx, delta, searchMatches.length);
-    scrollToCurrent();
+    void scrollToCurrent();
   }
 
   function closeSearch() {
@@ -488,6 +620,7 @@
 </script>
 
 <svelte:window onkeydown={onWindowKey} />
+<svelte:document onselectionchange={onSelectionChange} />
 
 <div class="output">
   {#if store.searchOpen}
@@ -510,8 +643,8 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="pane"
-    class:following={autoFollow}
     data-testid="e2e-output"
+    data-line-count={tab.lines.length}
     bind:this={viewport}
     onscroll={onScroll}
     onwheel={onViewportWheel}
@@ -522,9 +655,15 @@
     style="font-size:{fontSize}px"
   >
     <div class="scroll-content" bind:this={contentEl}>
-      {#each tab.lines as line (line.id)}
+      <div aria-hidden="true" style:height={spacing.above + "px"}></div>
+      {#each visible.rows as line, i (line.id)}
+        {@const index = visible.from + i}
+        {#if visible.gap && index === visible.gap.start}
+          <div aria-hidden="true" style:height={spacing.gap + "px"}></div>
+        {/if}
+        {@const row = visible.gap && index >= visible.gap.start ? index + visible.gap.end - visible.gap.start : index}
         {#if isBlank(line)}
-          <div class="line blank">&nbsp;</div>
+          <div class="line blank" data-row={row} use:observeRow>&nbsp;</div>
         {:else}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -533,6 +672,8 @@
             class:echo={line.isEcho}
             class:suppressed={!!line.suppressed}
             class:search-current={line.id === currentMatchId}
+            data-row={row}
+            use:observeRow
             data-lid={line.id}
             data-speech-speaker={line.speechSpeaker || undefined}
             onclick={() => line.suppressed && reveal(line)}
@@ -547,6 +688,7 @@
           </div>
         {/if}
       {/each}
+      <div aria-hidden="true" style:height={spacing.below + "px"}></div>
     </div>
   </div>
 
@@ -610,10 +752,6 @@
     background: var(--bg);
     user-select: text;
     contain: layout style paint;
-  }
-  /* While following, application code owns tail anchoring. When detached,
-     restore native anchoring so a reader's scrollback position stays stable. */
-  .pane.following {
     overflow-anchor: none;
   }
   .scroll-content {
@@ -749,10 +887,6 @@
     white-space: pre-wrap;
     word-break: break-word;
     min-height: 1.4em;
-    /* Let the webview skip layout/paint for off-screen scrollback while keeping
-       every logical row in the DOM for search, selection, and exact scrolling. */
-    content-visibility: auto;
-    contain-intrinsic-size: auto 1.4em;
   }
   .line.search-current {
     outline: 1px solid var(--accent);

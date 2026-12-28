@@ -36,6 +36,13 @@ bridge values cannot leak into the documentation.
 in `.github/workflows/gui.yaml`, which fails the build on a flaky test (not
 just an outright failure) via `--fail-on-flaky-tests`.
 
+## Slow-machine coverage
+
+The standard suite checks typing at 4× renderer CPU throttling while the
+client follows 50,000 retained rows through a trim. For input or rendering
+changes, run the [extended input benchmark](input-latency.md) with a single
+worker and compare p95 typing delays under continuous and burst output.
+
 ## How it works
 
 - `fake-backend.ts` installs `window.go.gui.GuiApp` and `window.runtime`

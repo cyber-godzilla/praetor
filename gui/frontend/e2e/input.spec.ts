@@ -25,6 +25,64 @@ test("Enter sends the typed command and clears the input", async ({ page, backen
   await expect(backend.input).toHaveValue("");
 });
 
+for (const keep of [false, true]) {
+  test.describe(`type ahead with KeepInputOnSend=${keep}`, () => {
+    const config = makeConfig();
+    config.UI.KeepInputOnSend = keep;
+    test.use({ init: { ...baseInit, config } });
+
+    test("a pending send and its status check preserve the next draft", async ({ page, backend }) => {
+      // Hold the bridge promises independently so input lands inside both waits.
+      const gate = await page.evaluateHandle(() => {
+        const gui = window.go!.gui!;
+        const app = gui.GuiApp!;
+        let finishSend!: () => void;
+        let finishStatus!: () => void;
+        const send = new Promise<void>(resolve => { finishSend = resolve; });
+        const status = new Promise<void>(resolve => { finishStatus = resolve; });
+        let sent = false;
+        let checking = false;
+        gui.GuiApp = new Proxy(app, {
+          get(target, method: string) {
+            if (method === "SendInput") {
+              return async (line: string) => {
+                await target.SendInput(line);
+                await send;
+                sent = true;
+              };
+            }
+            if (method === "InputChainStatus" && sent) {
+              return async () => {
+                checking = true;
+                await status;
+                return target.InputChainStatus();
+              };
+            }
+            return target[method];
+          },
+        });
+        return { finishSend, finishStatus, checking: () => checking };
+      });
+      await backend.input.fill("look");
+      await page.keyboard.press("Enter");
+      await expect.poll(() => backend.args("SendInput")).toEqual([["look"]]);
+      await expect(backend.input).toBeFocused();
+      await page.keyboard.type("no");
+      await expect(backend.input).toHaveValue("no");
+      await gate.evaluate(g => g.finishSend());
+      await expect.poll(() => gate.evaluate(g => g.checking())).toBe(true);
+      await page.keyboard.type("rth");
+      await expect(backend.input).toHaveValue("north");
+      await page.keyboard.press("Enter");
+      await expect.poll(() => backend.args("SendInput")).toEqual([["look"], ["north"]]);
+      await page.keyboard.type("east");
+      await gate.evaluate(g => g.finishStatus());
+      await expect(backend.input).toHaveValue("east");
+      await expect(backend.input).toBeFocused();
+    });
+  });
+}
+
 test("typed mode arguments reach the shared command parser unchanged", async ({ page, backend }) => {
   await backend.input.fill("/mode unlock_all sack");
   await page.keyboard.press("Enter");

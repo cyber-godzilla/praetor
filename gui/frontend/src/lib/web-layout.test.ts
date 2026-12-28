@@ -48,18 +48,10 @@ describe("web responsive layout contract", () => {
     expect(output).toContain("viewport.scrollTop");
   });
 
-  it("re-enables the command input before restoring desktop focus after submit", () => {
+  it("keeps the command field editable while guarding the Send button", () => {
     const input = source("../components/InputLine.svelte");
-    const finallyBlock = input.indexOf("} finally {");
-    const enabled = input.indexOf("submitting = false;", finallyBlock);
-    const rendered = input.indexOf("await tick();", enabled);
-    const focused = input.indexOf("inputEl?.focus();", rendered);
-
-    expect(finallyBlock).toBeGreaterThan(-1);
-    expect(enabled).toBeGreaterThan(finallyBlock);
-    expect(rendered).toBeGreaterThan(enabled);
-    expect(focused).toBeGreaterThan(rendered);
-    expect(input.slice(rendered, focused)).toContain("stickyFocusEnabled()");
+    expect(input).toMatch(/<textarea\b[^>]*disabled=\{!store.transportReady\}/);
+    expect(input).toMatch(/<button class="send"[^>]*disabled=\{!store.transportReady \|\| submitting\}/);
   });
 
   it("wires the browser-mobile preferences together in display settings", () => {

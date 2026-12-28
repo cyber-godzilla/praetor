@@ -38,6 +38,7 @@ describe("store connection routing", () => {
     store.activeCharacterProfileID = defaultProfileID;
     store.debug = false;
     store.rebuildTabs([]);
+    store.resetSession();
     store.accounts = [];
     store.screen = "loading";
     store.disconnectNotice = "";
@@ -88,6 +89,21 @@ describe("store connection routing", () => {
     store.apply(conn("connected"));
 
     expect(store.tabs[store.activeTab]?.id).toBe(COMPONENT_IDS.all);
+  });
+
+  it.each(["", "connection closed"])("keeps only All history over a disconnect (%s)", (reason) => {
+    store.rebuildTabs([{ ID: "chat", Name: "Chat", Visible: true, EchoCommands: false, Rules: [] }]);
+    const text = (value: string): WireEvent => ({
+      kind: Kind.Text, text: { text: value, segments: [{ text: value }], isEcho: false, timestamp: 0 },
+    });
+    store.apply([...conn("connected"), text("previous character")]);
+    expect(store.viewByID("chat")!.lines.length).toBe(1);
+    store.health = 42;
+    store.apply([...conn("disconnected", reason), text("late event"), ...conn("connected"), text("new character")]);
+    const all = store.viewByID(COMPONENT_IDS.all)!;
+    expect(all.lines.range().map(row => row.segments[0].text)).toEqual(["previous character", "new character"]);
+    expect(store.viewByID("chat")!.lines.range().map(row => row.segments[0].text)).toEqual(["new character"]);
+    expect(store.health).toBeNull();
   });
 
   it("resetSession clears output, status, mode, and graphics", () => {
@@ -160,12 +176,14 @@ describe("store connection routing", () => {
       ],
     };
     store.apply(conn("connected"));
+    store.addLocalLine("before character switch");
 
     store.apply([{
       kind: Kind.CharacterProfile,
       characterProfile: { id: marcusProfileID, name: "Marcus" },
     }]);
 
+    expect(store.viewByID(COMPONENT_IDS.all)?.lines.at(-1)?.segments[0].text).toBe("before character switch");
     expect(store.activeCharacterProfileID).toBe(marcusProfileID);
     expect(store.characterProfile()?.Variables).toEqual({ target: "bandit" });
     expect(store.selectedActionSetID).toBe("marcus-actions");
@@ -321,7 +339,7 @@ describe("store connection routing", () => {
     store.rebuildTabs([{ ID: "custom-chat", Name: "Renamed", Visible: true, EchoCommands: false, Rules: [] }]);
     const view = store.viewByID("custom-chat");
     expect(view?.name).toBe("Renamed");
-    expect(view?.lines.map((line) => line.segments[0].text)).toEqual(["hello"]);
+    expect(view?.lines.range().map((line) => line.segments[0].text)).toEqual(["hello"]);
   });
 
   it("installs the complete web fixture atomically and idempotently", () => {
@@ -362,7 +380,7 @@ describe("store connection routing", () => {
     expect(all.lines.length).toBeLessThanOrEqual(50 + 256);
     expect(all.lines.length).toBeGreaterThanOrEqual(50);
     // The most recent line is always retained.
-    const last = all.lines[all.lines.length - 1];
+    const last = all.lines.at(-1)!;
     expect(last.segments[0].text).toBe("line 499");
   });
 });
@@ -374,7 +392,7 @@ describe("addLocalLine", () => {
     const before = all.lines.length;
     store.addLocalLine("Note A — hello");
     expect(all.lines.length).toBe(before + 1);
-    const last = all.lines[all.lines.length - 1];
+    const last = all.lines.at(-1)!;
     expect(last.segments[0].text).toBe("Note A — hello");
     expect(last.isEcho).toBe(false);
   });

@@ -195,6 +195,11 @@ names are unique case-insensitively, and `Default` and `Global` are reserved.
 An active `/play` blocks switching. Slash-command switches also refuse while a
 Lua mode is active; the visual picker can offer to stop that mode first.
 
+The GUI's **All** tab keeps its scrollback when you switch characters or log
+back into the game in the same window, even with a different game account.
+The usual `ui.scrollback` limit applies. Custom views still follow their own
+profiles. Closing the window or signing out of the web client clears local history.
+
 Default cannot be deleted and does not have an account or character number.
 New profiles receive a snapshot copy of Default's variable list. After creation,
 each profile owns its complete list independently: adding, editing, or deleting

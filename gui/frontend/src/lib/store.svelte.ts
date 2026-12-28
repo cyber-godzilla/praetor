@@ -25,10 +25,7 @@ import type { DisplayMode } from "./display";
 import { expandVariables } from "./variables";
 import { compileWildcard } from "./wildcard";
 import { BUILTIN_VIEWS, COMPONENT_IDS, mainComponentIDs } from "./layout";
-
-// Extra lines the scrollback buffer may hold above the configured cap before a
-// front-trim runs, so the O(n) keyed-each reconciliation amortizes over a burst.
-const TRIM_CHUNK = 256;
+import { Scrollback } from "./scrollback.svelte";
 
 export type Screen = "loading" | "account" | "login" | "connecting" | "game";
 export type TabKind = "all" | "custom" | "metrics" | "debug" | "map" | "exits" | "vitals" | "actions" | "modes" | "variables";
@@ -60,7 +57,7 @@ export interface Tab {
   visible: boolean;
   rules: CompiledRule[];
   echoCommands: boolean;
-  lines: Line[];
+  lines: Scrollback;
   unread: boolean;
 }
 
@@ -243,7 +240,7 @@ class AppStore {
           include: r.Include,
           active: r.Active,
         })),
-        lines: prev.get(ct.ID)?.lines ?? [],
+        lines: prev.get(ct.ID)?.lines ?? new Scrollback(),
         unread: prev.get(ct.ID)?.unread ?? false,
       });
     }
@@ -257,7 +254,7 @@ class AppStore {
         visible: view.kind !== "debug" || this.debug,
         rules: [],
         echoCommands: view.kind === "all",
-        lines: previous?.lines ?? [],
+        lines: previous?.lines ?? new Scrollback(),
         unread: previous?.unread ?? false,
       });
     }
@@ -339,16 +336,7 @@ class AppStore {
   // when it is not the active tab (only for lines that "count" — non-blank
   // text, mirroring the TUI's unread rule).
   private appendLine(tab: Tab, line: Line, marksUnread = false) {
-    tab.lines.push(line);
-    const cap = this.scrollback;
-    // Batch the front-trim: only trim once the buffer exceeds cap + TRIM_CHUNK,
-    // then drop back to cap. Trimming one line per append (splice from the front)
-    // triggers an O(n) reconciliation of the keyed {#each} on every append during
-    // a burst; batching amortizes that cost over TRIM_CHUNK appends. The buffer
-    // holds at most cap + TRIM_CHUNK lines (slightly more history, never less).
-    if (cap > 0 && tab.lines.length > cap + TRIM_CHUNK) {
-      tab.lines.splice(0, tab.lines.length - cap);
-    }
+    tab.lines.append(line, this.scrollback);
     if (marksUnread && this.tabs[this.activeTab] !== tab) tab.unread = true;
   }
 
@@ -372,13 +360,13 @@ class AppStore {
   }
 
   private ingestSuppressed(p: SuppressPayload) {
-    const line: Line = {
+    const line: Line = $state({
       id: this.nextLineId++,
       segments: p.placeholderStyled ?? [],
       isEcho: false,
       speechSpeaker: p.speechSpeaker,
       suppressed: { placeholder: p.placeholderStyled ?? [], original: p.originalStyled ?? [], revealed: false },
-    };
+    });
     const mark = (p.originalText ?? "").trim() !== "";
     for (const tab of this.tabs) {
       if (tab.kind === "all") {
@@ -426,13 +414,11 @@ class AppStore {
     }
   }
 
-  // resetSession clears all game-session state (output, status, mode, graphics)
-  // back to initial values, leaving config, accounts, and version intact.
-  // Called when the connection ends (logout or drop) before returning to the
-  // bootup screen.
-  resetSession() {
+  // Game logins share the window's All history. Authentication changes and
+  // authoritative snapshots still need a clean buffer before replay.
+  resetSession({ keepAllScrollback = false } = {}) {
     for (const tab of this.tabs) {
-      tab.lines = [];
+      if (!keepAllScrollback || tab.kind !== "all") tab.lines = new Scrollback();
       tab.unread = false;
     }
     this.selectTabByID(COMPONENT_IDS.all);
@@ -493,11 +479,11 @@ class AppStore {
       this.screen = "game";
       return;
     }
-    // Disconnected: wipe session state and return to the bootup screen. A
+    // Disconnected: reset game state and return to the bootup screen. A
     // non-empty reason means the socket dropped (not a user logout) — surface
     // it as a banner; an empty reason is a clean user-initiated logout.
     const reason = c.reason ?? "";
-    this.resetSession();
+    this.resetSession({ keepAllScrollback: true });
     this.disconnectNotice = reason;
     this.screen = this.accounts.length > 0 ? "account" : "login";
   }

@@ -79,9 +79,14 @@
   let play = $state<PlayState>(IDLE_PLAY);
   let chain = $state<InputChainStatus>(IDLE_CHAIN);
 
+  // Background polling and consecutive sends can overlap. An older response
+  // must not replace the status returned for a more recent command.
+  let chainRequest = 0;
   async function refreshInputChain() {
+    const request = ++chainRequest;
     try {
-      chain = await api.inputChainStatus();
+      const status = await api.inputChainStatus();
+      if (request === chainRequest) chain = status;
     } catch {
       // A failed local status call is transient; the next poll retries.
     }
@@ -168,6 +173,7 @@
   // the shared scheduler while connected instead of relying only on submit().
   $effect(() => {
     if (store.connState !== "connected") {
+      chainRequest++;
       chain = IDLE_CHAIN;
       return;
     }
@@ -405,17 +411,9 @@
       if (history.length > 200) history.shift();
     }
     histIdx = -1;
-    // Slash commands are control actions rather than useful repeatable game
-    // input. Always clear them after submission so their completion hints do
-    // not cover the newest output line. trimStart also handles commands pasted
-    // with incidental leading whitespace.
-    const isSlashCommand = line.trimStart().startsWith("/");
-    if (store.config?.UI?.KeepInputOnSend && line !== "" && !isSlashCommand) {
-      // Keep the sent line and select it all: Enter re-sends it verbatim,
-      // while any typing or Backspace replaces the whole thing. Assigning
-      // `line` (not leaving `value` be) makes the kept text exactly what was
-      // sent, even if the field changed during submit()'s awaits. Selection is
-      // deferred: the bound textarea has not taken the value yet.
+    // Prepare the next draft before the first await. A late reply must never
+    // clear text typed since Enter or move the selection in the new draft.
+    if (store.config?.UI?.KeepInputOnSend && line !== "" && !line.trimStart().startsWith("/")) {
       value = line;
       queueMicrotask(() => inputEl?.select());
     } else {
@@ -423,35 +421,28 @@
     }
   }
 
-  async function submitOnce() {
-    const line = normalizeMobileCommand(value);
-    if (line !== value) value = line;
+  async function submitOnce(line: string) {
     const trimmed = line.trim();
     const lower = trimmed.toLowerCase();
 
     if (lower === "/pause") {
-      pushHistory(line);
       if (!(await api.pausePlay())) store.addToast("Play", "Nothing is playing.");
       return;
     }
     if (lower === "/resume") {
-      pushHistory(line);
       if (!(await api.resumePlay())) store.addToast("Play", "Nothing is paused.");
       return;
     }
     if (lower === "/stop") {
-      pushHistory(line);
       store.playActive = false;
       if (!(await api.stopPlay())) store.addToast("Play", "Nothing is playing.");
       return;
     }
     if (lower === "/next") {
-      pushHistory(line);
       await api.nextPlayStep();
       return;
     }
     if (lower === "/play") {
-      pushHistory(line);
       await openPlayPicker();
       return;
     }
@@ -459,35 +450,29 @@
     // Local commands handled by the UI (mirrors the TUI wrapper).
     if (lower === "/help") {
       store.openModal = "help";
-      pushHistory(line);
       return;
     }
     if (lower === "/guide") {
       store.openModal = "new-user";
-      pushHistory(line);
       return;
     }
     if (lower === "/list") {
       // Open the mode selector (a columnar, clickable list) rather than a
       // comma-separated toast.
       store.openModal = "modeselect";
-      pushHistory(line);
       return;
     }
     // /kudos family (open menu / add favorite / queue) — handled here because
     // the shared core does not interpret /kudos (it's a UI concern).
     if (lower === "/kudos" || lower.startsWith("/kudos ") || lower.startsWith("/kudos\t")) {
       await handleKudos(trimmed.slice("/kudos".length).trim());
-      pushHistory(line);
       return;
     }
     if (lower === "/notes" || lower.startsWith("/notes ") || lower.startsWith("/notes\t")) {
       await handleNotes(trimmed.slice("/notes".length).trim());
-      pushHistory(line);
       return;
     }
     if (lower === "/send") {
-      pushHistory(line);
       if (store.connState !== "connected") {
         store.addToast("Send", "Not connected — nothing was sent.");
         return;
@@ -511,15 +496,16 @@
     } catch (e) {
       store.addToast("Input error", String(e));
     }
-    await refreshInputChain();
-    pushHistory(line);
+    void refreshInputChain();
   }
 
   async function submit() {
     if (submitting || !store.transportReady) return;
     submitting = true;
     try {
-      await submitOnce();
+      const line = normalizeMobileCommand(value);
+      pushHistory(line);
+      await submitOnce(line);
     } catch (error) {
       // The web transport has already moved the application back to its
       // authentication screen. Do not leave a redundant command-failure toast
@@ -529,13 +515,6 @@
       }
     } finally {
       submitting = false;
-      // A disabled input is blurred by browsers while the request is in
-      // flight. Wait for Svelte to enable it again before restoring desktop
-      // focus; mobile preserves its tap-to-focus policy.
-      await tick();
-      if (!store.openModal && store.transportReady && stickyFocusEnabled()) {
-        inputEl?.focus();
-      }
     }
   }
 
@@ -904,7 +883,7 @@
       spellcheck={store.config?.UI?.InputSpellcheck ?? true}
       autocomplete="off"
       autocapitalize={api.inWeb() && (store.config?.UI?.MobileLowercaseFirstLetter ?? false) ? "none" : "sentences"}
-      disabled={!store.transportReady || submitting}
+      disabled={!store.transportReady}
       placeholder={store.connState === "connected" ? "" : "(disconnected)"}
     ></textarea>
     <button class="send" onclick={submit} aria-label="Send command" disabled={!store.transportReady || submitting}>Send</button>
